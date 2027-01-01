@@ -21,6 +21,9 @@ dependencies = [
 
 [project.optional-dependencies]
 viz = ["matplotlib>=3.8", "pillow>=10"]  # scripts/figures.py, scenario/render.py
+mcp = [
+    "fastmcp>=4.2.12",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

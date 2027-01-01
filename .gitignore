@@ -15,3 +15,5 @@ wandb/
 mlflow.db
 mlruns/
 mlartifacts/
+outputs-py312/
+experiments.log
