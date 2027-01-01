@@ -1,6 +1,7 @@
 """The MCP tools, called through an in-memory MCP client the way an assistant would call them."""
 
 import asyncio
+import json
 
 import mlflow
 import pytest
@@ -62,3 +63,75 @@ def test_compare_runs_explains_bad_input(store):
         call("compare_runs", names=["ev50-fedavg", "ev50-typo"])
     with pytest.raises(Exception, match="r2_median"):  # lists the metrics the run has
         call("compare_runs", names=["ev50-fedavg", "ev50-fedadam"], metric="accuracy")
+
+
+@pytest.fixture
+def ftavg_run(store, tmp_path):
+    """A FaultTolerantFedAvg run whose round 2 was rejected and whose round 3 hurt two of three clients."""
+
+    def clients(*r2):
+        return [{"client": str(i), "r2": v, "mae": 1.0, "num-examples": 10} for i, v in enumerate(r2)]
+
+    rounds = [
+        {
+            "round": 1,
+            "train": {"train-loss": 0.2},
+            "failures": {"train": 0, "evaluate": 0},
+            "clients": clients(0.1, 0.2, 0.3),
+        },
+        {"round": 2, "train": {}, "failures": {"train": 20, "evaluate": 0}, "clients": clients(0.1, 0.2, 0.3)},
+        {
+            "round": 3,
+            "train": {"train-loss": 0.1},
+            "failures": {"train": 1, "evaluate": 1},
+            "clients": clients(-0.5, 0.0, 0.6),
+        },
+    ]
+    (tmp_path / "results.json").write_text(json.dumps({"rounds": rounds}))
+    with mlflow.start_run(run_name="ev50-ftavg"):
+        mlflow.log_params({"strategy": "fault-tolerant", "num_clients": 50, "fraction_train": 0.5})
+        mlflow.log_artifact(str(tmp_path / "results.json"))
+
+
+def test_round_summary_reports_a_rejected_round(ftavg_run):
+    facts = call("round_summary", run="ev50-ftavg", server_round=2)
+    assert facts["model_updated"] is False
+    assert facts["train_failures"] == 20 and facts["clients_sampled_for_training"] == 25
+    assert facts["r2_median"] == facts["r2_median_previous_round"] == 0.2
+    assert facts["largest_r2_drops"] == []  # nothing changed, so nothing dropped
+
+
+def test_round_summary_names_the_clients_that_got_worse(ftavg_run):
+    facts = call("round_summary", run="ev50-ftavg", server_round=3)
+    assert facts["model_updated"] is True and facts["train_loss"] == 0.1
+    assert facts["largest_r2_drops"] == [
+        {"client": "0", "r2_previous_round": 0.1, "r2": -0.5},
+        {"client": "1", "r2_previous_round": 0.2, "r2": 0.0},
+    ]  # client 2 improved, so it is not listed
+    with pytest.raises(Exception, match="rounds 1 to 3"):
+        call("round_summary", run="ev50-ftavg", server_round=4)
+
+
+def test_client_metrics_shows_the_spread_and_the_worst_clients(ftavg_run):
+    facts = call("client_metrics", run="ev50-ftavg", limit=2)  # default: the last round
+    assert facts["round"] == 3 and facts["clients"] == 3 and not facts["lower_is_better"]
+    assert (facts["min"], facts["quartile_1"], facts["median"], facts["quartile_3"], facts["max"]) == (
+        -0.5,
+        -0.25,
+        0.0,
+        0.3,
+        0.6,
+    )
+    assert facts["worst_clients"] == [
+        {"client": "0", "r2": -0.5, "test_examples": 10},
+        {"client": "1", "r2": 0.0, "test_examples": 10},
+    ]
+    assert facts["clients_below_0"] == 1 and facts["clients_above_0.5"] == 1
+
+
+def test_client_metrics_explains_bad_input(ftavg_run):
+    assert call("client_metrics", run="ev50-ftavg", metric="mae")["lower_is_better"]
+    with pytest.raises(Exception, match="'mae', 'r2'"):  # lists the metrics that exist
+        call("client_metrics", run="ev50-ftavg", metric="accuracy")
+    with pytest.raises(Exception, match="1 to 20"):
+        call("client_metrics", run="ev50-ftavg", limit=0)
