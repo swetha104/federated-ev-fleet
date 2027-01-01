@@ -6,6 +6,11 @@ Start it from the repo root (MLflow's default store is ./mlflow.db), or set MLFL
 
 import json
 import math
+import os
+import re
+import subprocess
+import sys
+import threading
 from pathlib import Path
 
 import mlflow
@@ -17,6 +22,14 @@ mcp = FastMCP("evfl")
 
 # The params that tell runs apart in scripts/experiments.sh; the rest are the same in every run.
 KEY_PARAMS = ("strategy", "num_clients", "rounds", "local_epochs", "finetune_epochs", "dropout", "dp_noise")
+
+# start_experiment runs `python -m evfl.run` from the repo root, writing to outputs/<name>.
+ROOT = Path(__file__).resolve().parents[2]
+ACTIVE = "outputs/mcp-active.json"  # the one run started through MCP that may still be going
+# Guards: an assistant may start runs, but only small ones, one at a time, with known settings.
+LIMITS = {"num_clients": (2, 50), "rounds": (1, 40), "local_epochs": (1, 5), "finetune_epochs": (0, 5)}
+STRATEGIES = ("fedavg", "fedadam", "fault-tolerant")
+_processes: dict[int, subprocess.Popen] = {}  # runs started by this server process, by PID
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
@@ -145,6 +158,119 @@ def client_metrics(
         facts["clients_below_0"] = int((values < 0).sum())
         facts["clients_above_0.5"] = int((values > 0.5).sum())
     return facts
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False})
+def start_experiment(
+    name: str,
+    kind: str = "ev",
+    strategy: str = "fedavg",
+    num_clients: int = 10,
+    rounds: int = 10,
+    local_epochs: int = 2,
+    finetune_epochs: int = 0,
+    dropout: float = 0.0,
+    dp_noise: float = 0.0,
+) -> dict:
+    """Start one federated run in the background and return at once; it takes minutes, and appears in MLflow
+    (under its name, prefixed "mcp-") only when it has finished. Check it with experiment_status. Limits:
+    2-50 clients, 1-40 rounds, 1-5 local epochs, 0-5 fine-tuning epochs, dropout 0-0.9, dp_noise 0-5 (0 = no DP);
+    strategy fedavg, fedadam or fault-tolerant; kind "ev" or "cs". Only one run at a time. Name: lowercase
+    letters, digits and hyphens, not used before."""
+    _check_name(name)
+    if kind not in ("ev", "cs"):
+        raise ValueError(f"kind must be 'ev' or 'cs', not {kind!r}.")
+    if strategy not in STRATEGIES:
+        raise ValueError(f"strategy must be one of {STRATEGIES}, not {strategy!r}.")
+    settings = {"num_clients": num_clients, "rounds": rounds, "local_epochs": local_epochs}
+    settings |= {"finetune_epochs": finetune_epochs}
+    for key, (low, high) in LIMITS.items():
+        if not low <= settings[key] <= high:
+            raise ValueError(f"{key} must be {low} to {high}, not {settings[key]}.")
+    if not (0 <= dropout <= 0.9 and 0 <= dp_noise <= 5):
+        raise ValueError("dropout must be 0 to 0.9 and dp_noise 0 to 5.")
+    active = _active_run()
+    if active is not None:
+        raise ValueError(f"Run {active['name']!r} is still going; wait for it (experiment_status) first.")
+    run_name = f"mcp-{name}"
+    out_dir = ROOT / "outputs" / run_name
+    if out_dir.exists():
+        raise ValueError(f"{run_name!r} exists already; choose another name.")
+    args = [
+        sys.executable,
+        "-m",
+        "evfl.run",
+        "--kind",
+        kind,
+        "--strategy",
+        strategy,
+        "--out-dir",
+        f"outputs/{run_name}",
+    ]
+    if kind == "cs":
+        args += ["--data-dir", "data/cs"]
+    for key, value in {**settings, "dropout": dropout, "dp_noise": dp_noise}.items():
+        args += [f"--{key.replace('_', '-')}", str(value)]
+    out_dir.mkdir(parents=True)
+    with open(out_dir / "run.log", "w") as log:
+        # A new session, so the run survives the MCP server (and the assistant's session) ending.
+        process = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    _processes[process.pid] = process
+    # Collect its exit status as soon as it ends: an ended child that nobody has waited for stays a zombie,
+    # and every other process (a new session's server too) would see it as still running.
+    threading.Thread(target=process.wait, daemon=True).start()
+    (ROOT / ACTIVE).write_text(json.dumps({"name": run_name, "pid": process.pid}))
+    return {"name": run_name, "status": "started", "command": " ".join(args[1:]), "log": f"outputs/{run_name}/run.log"}
+
+
+@mcp.tool(annotations={"readOnlyHint": True})
+def experiment_status(name: str) -> dict:
+    """Whether a run started with start_experiment is running, finished or failed. Give its name with or
+    without the "mcp-" prefix. A failed run comes with the last lines of its log."""
+    name = name.removeprefix("mcp-")
+    _check_name(name)  # the name becomes a path: no "../"
+    run_name = f"mcp-{name}"
+    out_dir = ROOT / "outputs" / run_name
+    if not out_dir.exists():
+        raise ValueError(f"No run {run_name!r} was started through MCP.")
+    active = _active_run()
+    if active is not None and active["name"] == run_name:
+        return {"name": run_name, "status": "running"}
+    if (out_dir / "results.json").exists():
+        rounds = json.loads((out_dir / "results.json").read_text())["rounds"]
+        in_mlflow = bool(
+            MlflowClient().search_runs(
+                [e.experiment_id for e in MlflowClient().search_experiments()], f"attributes.run_name = '{run_name}'"
+            )
+        )
+        return {"name": run_name, "status": "finished", "rounds": len(rounds), "in_mlflow": in_mlflow}
+    log = (out_dir / "run.log").read_text(errors="replace").splitlines() if (out_dir / "run.log").exists() else []
+    return {"name": run_name, "status": "failed", "log_tail": log[-10:]}
+
+
+def _check_name(name: str) -> None:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+        raise ValueError(f"name must be 1-40 lowercase letters, digits and hyphens, e.g. 'fedavg-test', not {name!r}.")
+
+
+def _active_run() -> dict | None:
+    """The run in outputs/mcp-active.json if its process is still alive; a finished run frees the slot."""
+    path = ROOT / ACTIVE
+    if not path.exists():
+        return None
+    active = json.loads(path.read_text())
+    if active["pid"] in _processes:
+        alive = _processes[active["pid"]].poll() is None
+    else:  # started by an earlier server process
+        try:
+            os.kill(active["pid"], 0)  # signal 0 only checks that the process exists
+            alive = True
+        except ProcessLookupError:
+            alive = False
+    if not alive:
+        path.unlink()
+        return None
+    return active
 
 
 def _run_and_rounds(run: str, experiment: str, server_round: int | None):

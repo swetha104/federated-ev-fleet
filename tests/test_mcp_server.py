@@ -135,3 +135,66 @@ def test_client_metrics_explains_bad_input(ftavg_run):
         call("client_metrics", run="ev50-ftavg", metric="accuracy")
     with pytest.raises(Exception, match="1 to 20"):
         call("client_metrics", run="ev50-ftavg", limit=0)
+
+
+class FakeProcess:
+    """Stands in for the training subprocess; `running` is flipped by the test."""
+
+    def __init__(self, args, **kwargs):
+        self.args, self.pid, self.running = args, 4242, True
+        FakeProcess.last = self
+
+    def poll(self):
+        return None if self.running else 0
+
+    def wait(self):
+        return None  # the reaper thread calls this; the test decides when the run ends
+
+
+@pytest.fixture
+def sandbox(store, tmp_path, monkeypatch):
+    import evfl.mcp_server as server
+
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    monkeypatch.setattr(server.subprocess, "Popen", FakeProcess)
+    (tmp_path / "outputs").mkdir()
+    return tmp_path
+
+
+def test_start_experiment_refuses_what_the_guards_forbid(sandbox):
+    for bad, reason in [
+        ({"name": "Bad Name!"}, "lowercase"),
+        ({"name": "ok", "num_clients": 500}, "num_clients must be 2 to 50"),
+        ({"name": "ok", "rounds": 0}, "rounds must be 1 to 40"),
+        ({"name": "ok", "strategy": "fedprox"}, "strategy must be one of"),
+        ({"name": "ok", "dp_noise": 10}, "dp_noise 0 to 5"),
+    ]:
+        with pytest.raises(Exception, match=reason):
+            call("start_experiment", **bad)
+    with pytest.raises(Exception, match="lowercase"):  # a name becomes a path: no way out of outputs/
+        call("experiment_status", name="../../etc")
+    assert not FakeProcess.__dict__.get("last")
+
+
+def test_start_experiment_runs_one_at_a_time_and_reports_status(sandbox):
+    started = call("start_experiment", name="quick", num_clients=5, rounds=3)
+    assert started["name"] == "mcp-quick" and started["status"] == "started"
+    assert "--num-clients 5" in started["command"] and "--out-dir outputs/mcp-quick" in started["command"]
+    assert call("experiment_status", name="quick")["status"] == "running"
+    with pytest.raises(Exception, match="still going"):
+        call("start_experiment", name="second")
+
+    FakeProcess.last.running = False  # it ended without results.json: a failure
+    (sandbox / "outputs/mcp-quick/run.log").write_text("step 1\nInsufficientDataError: client 7\n")
+    failed = call("experiment_status", name="mcp-quick")
+    assert failed["status"] == "failed" and failed["log_tail"][-1] == "InsufficientDataError: client 7"
+
+    (sandbox / "outputs/mcp-quick/results.json").write_text(json.dumps({"rounds": [{}, {}, {}]}))
+    assert call("experiment_status", name="quick") == {
+        "name": "mcp-quick",
+        "status": "finished",
+        "rounds": 3,
+        "in_mlflow": False,  # results.json is written just before the MLflow logging
+    }
+    with pytest.raises(Exception, match="exists already"):
+        call("start_experiment", name="quick")
