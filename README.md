@@ -24,7 +24,8 @@ All data is **simulated** with [SUMO](https://eclipse.dev/sumo/) on OpenStreetMa
 | Model | 1-layer LSTM, 32 units | 1-layer LSTM, 32 units |
 | Baselines | local-only, centralized | local-only, centralized |
 
-Built on **Flower 1.42** (Message API, simulation runtime on Ray), **PyTorch** and **Opacus**.
+Built on **Flower 1.43** (Message API, simulation runtime on Ray), **PyTorch** and **Opacus**.
+Experiments are tracked in **MLflow**, and an **MCP server** (FastMCP) lets an AI assistant list, compare and start runs.
 
 ## How it works
 
@@ -207,7 +208,7 @@ and [`tests/test_v1_regressions.py`](tests/test_v1_regressions.py) pins the fixe
 | **Fault tolerance** | Failures came from an `UnboundLocalError`; never compared with FedAvg. | Explicit failures, seeded dropout injection, head-to-head comparison. |
 | **Aggregate metric** | Sample-weighted mean of per-client R² (one bad client dominates). | Medians and share of clients above a threshold. |
 | **Data** | 6-row sample in the repo; network and a loader module missing. | `scenario/build.py` regenerates everything from OSM in one command. |
-| **Engineering** | Flower 1.0, hard-coded paths and client IDs, no tests. | Flower 1.42 Message API, CLI config, tests, CI; uv lockfile with exact versions and CPU-only PyTorch on Linux. |
+| **Engineering** | Flower 1.0, hard-coded paths and client IDs, no tests. | Flower 1.43 Message API, CLI config, tests, CI; uv lockfile with exact versions and CPU-only PyTorch on Linux. |
 
 ## Repository layout
 
