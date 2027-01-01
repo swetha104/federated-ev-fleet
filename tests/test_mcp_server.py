@@ -45,3 +45,20 @@ def test_list_runs_reports_final_round_and_distinguishing_params(store):
 def test_list_runs_names_the_experiments_that_exist(store):
     with pytest.raises(Exception, match="evfl-ev"):
         call("list_runs", experiment="no-such-experiment")
+
+
+def test_compare_runs_gives_final_best_and_curve(store):
+    result = call("compare_runs", names=["ev50-fedavg", "ev50-fedadam"])
+    fedavg, fedadam = result["runs"]
+    assert result["metric"] == "r2_median" and not result["lower_is_better"]
+    assert fedavg == {"name": "ev50-fedavg", "final": 0.5, "best": 0.5, "best_round": 2, "curve": [[1, 0.1], [2, 0.5]]}
+    assert fedadam["final"] == 0.4
+
+
+def test_compare_runs_explains_bad_input(store):
+    with pytest.raises(Exception, match="2 to 4"):
+        call("compare_runs", names=["ev50-fedavg"])
+    with pytest.raises(Exception, match="ev50-fedadam"):  # lists the runs that exist
+        call("compare_runs", names=["ev50-fedavg", "ev50-typo"])
+    with pytest.raises(Exception, match="r2_median"):  # lists the metrics the run has
+        call("compare_runs", names=["ev50-fedavg", "ev50-fedadam"], metric="accuracy")
