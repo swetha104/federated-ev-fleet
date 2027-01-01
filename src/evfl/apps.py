@@ -6,11 +6,15 @@ station (use case b). `partition-id` from the node config picks which one.
 
 import copy
 import json
+import platform
 import random
+import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import mlflow
+import numpy as np
 import torch
 from flwr.app import ArrayRecord, ConfigRecord, Context, Message, MetricRecord, RecordDict
 from flwr.clientapp import ClientApp
@@ -156,7 +160,9 @@ def make_server_app(cfg: RunConfig) -> ServerApp:
             num_rounds=cfg.rounds,
             train_config=ConfigRecord({"lr": cfg.lr}),
         )
-        write_results(cfg, strategy, result, time.time() - started)
+        seconds = time.time() - started
+        write_results(cfg, strategy, result, seconds)
+        log_to_mlflow(cfg, strategy, seconds)
 
     return app
 
@@ -184,3 +190,35 @@ def write_results(cfg: RunConfig, strategy: EVFedAvg, result, seconds: float) ->
     )
     if result.arrays is not None:
         torch.save(result.arrays.to_torch_state_dict(), out / "model.pt")
+
+
+def log_to_mlflow(cfg: RunConfig, strategy: EVFedAvg, seconds: float) -> None:
+    """Record the finished run in MLflow: config as params, per-round medians as metrics."""
+    mlflow.set_experiment(f"evfl-{cfg.kind}")
+    with mlflow.start_run(run_name=Path(cfg.out_dir).name):
+        mlflow.log_params(asdict(cfg))
+        mlflow.log_metric("seconds", seconds)
+        # MLflow already tags the git commit (mlflow.source.git.commit); record whether it was dirty.
+        mlflow.set_tags({"python": platform.python_version(), "git_dirty": git_dirty()})
+        for rnd, clients in strategy.client_metrics.items():
+            if not clients:
+                continue  # round rejected by FaultTolerantFedAvg: nothing was measured
+            for key in clients[0]:
+                if key in ("num-examples", "partition-id"):
+                    continue
+                values = [c[key] for c in clients]
+                # Median, not mean: one client with R² of -180 would drag a mean far below the typical client.
+                mlflow.log_metric(f"{key}_median", float(np.nanmedian(values)), step=rnd)
+        # The per-client numbers behind the medians; model.pt stays in out_dir.
+        mlflow.log_artifact(str(Path(cfg.out_dir) / "results.json"))
+
+
+def git_dirty() -> str:
+    """'true' if tracked files differ from the commit, so the run's code is not exactly that commit."""
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):  # no git binary, or not a git checkout (e.g. a container)
+        return "unknown"
+    return "true" if status.stdout.strip() else "false"

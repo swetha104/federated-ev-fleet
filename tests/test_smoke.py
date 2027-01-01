@@ -6,13 +6,17 @@ work together, so a dependency upgrade that breaks the Flower or Ray integration
 
 import json
 
+import mlflow
 from flwr.simulation import run_simulation
 from test_v1_regressions import fake_ev_csv
 
 from evfl.apps import RunConfig, make_client_app, make_server_app
 
 
-def test_two_federated_rounds_end_to_end(tmp_path):
+def test_two_federated_rounds_end_to_end(tmp_path, monkeypatch):
+    # Keep the test's MLflow run, and its artifact folder (mlruns/ under the working directory), out of the repo.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    monkeypatch.chdir(tmp_path)
     data = fake_ev_csv(tmp_path, steps=400, vehicles=("0", "1", "2"))
     cfg = RunConfig(
         kind="ev",
@@ -37,3 +41,9 @@ def test_two_federated_rounds_end_to_end(tmp_path):
         assert sorted(c["client"] for c in rnd["clients"]) == ["0", "1", "2"]
         assert all("mae-ft" in c for c in rnd["clients"])
     assert (tmp_path / "run" / "model.pt").exists()
+
+    (run,) = mlflow.search_runs(experiment_names=["evfl-ev"], output_format="list")
+    assert run.data.params["num_clients"] == "3"
+    history = mlflow.MlflowClient().get_metric_history(run.info.run_id, "r2_median")
+    assert [m.step for m in history] == [1, 2]
+    assert "results.json" in [f.path for f in mlflow.MlflowClient().list_artifacts(run.info.run_id)]
